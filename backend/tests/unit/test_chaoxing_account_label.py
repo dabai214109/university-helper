@@ -99,3 +99,47 @@ def test_the_api_never_invents_a_name_when_nothing_is_available():
 
     assert name == ""
     assert uid == "2410532220"
+
+
+# ── both sign-in paths must persist the jar ─────────────────────────────────
+#
+# A password login used to live only in memory, so a task started afterwards
+# failed with "Missing credentials": the payload carries no password and the
+# vault was empty. Only the QR path ever wrote the vault.
+#
+# The endpoint module needs FastAPI, which this machine cannot install, so these
+# assert on the source instead of importing it. tools/check_undefined_names.py
+# covers the import-level mistakes that a source check cannot.
+
+import inspect
+from pathlib import Path
+
+_API_SRC = (
+    Path(__file__).resolve().parents[2] / "app" / "api" / "v1" / "chaoxing.py"
+).read_text(encoding="utf-8")
+
+
+def test_the_password_login_path_stores_the_session():
+    body = _API_SRC[_API_SRC.index("async def chaoxing_login("):]
+    body = body[: body.index("@router.get(\"/courses\")")]
+
+    assert "_store_session_after_login(user_id, result)" in body, (
+        "密码登录成功后必须把 cookie 落进 vault，否则任务会报 Missing credentials"
+    )
+
+
+def test_the_shared_helper_writes_cookies_name_and_uid():
+    body = _API_SRC[_API_SRC.index("def _store_session_after_login("):]
+    body = body[: body.index("_qr_sessions: dict")]
+
+    assert "chaoxing_cookie_vault.set(" in body
+    assert "nickname=name" in body
+    assert "uid=uid" in body
+    assert "except Exception" in body, "存储失败不能把登录变成失败"
+
+
+def test_the_qr_path_still_stores_the_session():
+    body = _API_SRC[_API_SRC.index("def login_worker("):]
+    body = body[: body.index("Only now is the session usable")]
+
+    assert "chaoxing_cookie_vault.set(" in body

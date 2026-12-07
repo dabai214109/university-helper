@@ -376,6 +376,32 @@ async def _run_blocking(func, *args, **kwargs):
 # login state.
 
 _QR_SESSION_TTL_SECONDS = 10 * 60
+def _store_session_after_login(user_id: str, login_result: Any) -> None:
+    """Persist the cookie jar of a freshly established session.
+
+    Both sign-in paths (password and QR) end up with a live client in memory. The
+    vault is what lets a task started minutes later re-authenticate, so the jar is
+    written here regardless of how the user signed in.
+
+    Failures are logged and swallowed: a storage hiccup must not turn a successful
+    login into a failed one, and the in-memory client still works for this session.
+    """
+    try:
+        client = signin_manager.get_client(user_id)
+        if client is None:
+            return
+        cookies = {cookie.name: cookie.value for cookie in client.session.cookies}
+        if not cookies:
+            logger.warning("Login succeeded but produced no cookies: user=%s", user_id)
+            return
+        login_data = login_result.get("data") if isinstance(login_result, dict) else None
+        name = str((login_data or {}).get("name") or "").strip()
+        uid = str((login_data or {}).get("uid") or "").strip()
+        chaoxing_cookie_vault.set(user_id, cookies, nickname=name, uid=uid)
+    except Exception:  # pragma: no cover - defensive
+        logger.exception("Failed to store the session jar: user=%s", user_id)
+
+
 _qr_sessions: dict[str, dict[str, Any]] = {}
 _qr_sessions_lock = threading.Lock()
 
@@ -775,6 +801,11 @@ async def chaoxing_login(
             password=request.password,
         )
     if result.get("status"):
+        # Mirror the QR path: persist the jar so tasks can start later. Without
+        # this a password login only existed in memory, and every task then
+        # failed with "Missing credentials" because the payload carries no
+        # password and the vault was empty.
+        _store_session_after_login(user_id, result)
         return {
             "status": True,
             "message": result.get("message", "ok"),
