@@ -21,6 +21,7 @@ from pydantic import (
 from starlette.datastructures import UploadFile as StarletteUploadFile
 
 from app.dependencies import get_current_user_id
+from app.services.course.chaoxing.account_label import resolve_account_label
 from app.services.course.chaoxing.cookie_vault import chaoxing_cookie_vault
 from app.services.course.chaoxing.qr_login import login_with_qr, sniff_image_mime
 from app.services.course.chaoxing.signin import signin_manager
@@ -498,21 +499,37 @@ async def chaoxing_qr_login(user_id: str = Depends(get_current_user_id)):
         # so the very next /courses call from the page already sees a session.
         try:
             login_result = signin_manager.login_with_cookie_jar(user_id, cookies)
-            # The account name is only known after the client is materialised:
-            # `login_with_cookies` reads it from passport2 (`messageName`) and
-            # reports it as `data.name`. The QR payload's own nickname is what the
-            # phone sent during the scan and is usually empty, so reading that
-            # alone left the page showing the numeric uid instead of a name.
-            resolved_name, resolved_uid = resolve_account_label(result, login_result)
-            chaoxing_cookie_vault.set(
-                user_id,
-                cookies,
-                nickname=resolved_name,
-                uid=resolved_uid,
-            )
         except Exception:  # pragma: no cover - defensive
             logger.exception("Failed to establish QR session: session=%s", session_id)
             login_result = {"status": False, "message": "登录态建立失败，请重试"}
+
+        # The account name is only known after the client is materialised:
+        # `login_with_cookies` reads it from passport2 (`messageName`) and reports
+        # it as `data.name`; the QR payload's own nickname is what the phone sent
+        # during the scan and is normally empty. This is cosmetic, so it is kept
+        # strictly outside the block above: a bug in label resolution must never
+        # cost the user a working session (it once did -- a NameError here threw
+        # away the vault write and every task then failed with "Missing
+        # credentials").
+        try:
+            resolved_name, resolved_uid = resolve_account_label(result, login_result)
+        except Exception:  # pragma: no cover - defensive
+            logger.exception("Could not resolve the account label: session=%s", session_id)
+            resolved_name, resolved_uid = "", str(result.get("uid") or "")
+
+        # Store the jar even when the probe above failed: the cookies may still be
+        # usable (for example when the validation endpoint is temporarily down),
+        # and re-scanning is far more expensive than a retry.
+        if isinstance(cookies, dict) and cookies:
+            try:
+                chaoxing_cookie_vault.set(
+                    user_id,
+                    cookies,
+                    nickname=resolved_name,
+                    uid=resolved_uid,
+                )
+            except Exception:  # pragma: no cover - defensive
+                logger.exception("Failed to store the cookie jar: session=%s", session_id)
 
         # Only now is the session usable, so this is when "success" is published.
         with _qr_sessions_lock:
