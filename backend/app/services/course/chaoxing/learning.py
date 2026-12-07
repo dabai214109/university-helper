@@ -3,12 +3,13 @@ import asyncio
 import configparser
 import enum
 import operator
+import re
 import sys
 import threading
 import time
 import traceback
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from queue import Empty, PriorityQueue
 
 try:
@@ -364,16 +365,52 @@ def _process_jobs_inline(
     return None
 
 
+_URL_QUERY = re.compile(r"(https?://[^\s?#'\"]+)[?#][^\s'\"]*")
+
+
+def describe_exception(exc: BaseException, limit: int = 200) -> str:
+    """One-line ``Type: message`` summary that is safe to show to the user.
+
+    URL query strings are dropped because request errors can echo tokens.
+    """
+    text = _URL_QUERY.sub(r"\1", " ".join(str(exc).split()))
+    if len(text) > limit:
+        text = text[: limit - 1] + "…"
+    name = type(exc).__name__
+    return f"{name}: {text}" if text else name
+
+
 @dataclass(order=True)
 class ChapterTask:
     index: int
     point: dict[str, Any]
     result: ChapterResult = ChapterResult.PENDING
     tries: int = 0
+    # Why the latest attempt failed ("" when it did not raise). Surfaced to the
+    # user instead of the chapter silently being retried and then dropped.
+    error: str = field(default="", compare=False)
+    error_type: str = field(default="", compare=False)
 
 
 class JobProcessor:
     _JOIN_POLL_INTERVAL = 0.2
+
+    def _process_task(self, task: ChapterTask) -> None:
+        """Run one attempt of a chapter and remember why it crashed, if it did.
+
+        Both scheduling paths used to duplicate this try/except inline, and both
+        threw the reason away: the chapter was retried and finally dropped with
+        only a generic log line, so the user could not tell what actually failed.
+        """
+        task.error = ""
+        task.error_type = ""
+        try:
+            task.result = process_chapter(self.chaoxing, self.course, task.point, self.speed, self.config)
+        except Exception as exc:
+            task.error = describe_exception(exc)
+            task.error_type = type(exc).__name__
+            logger.exception("Chapter processing crashed: {} ({})", task.point.get("title", "unknown"), task.error)
+            task.result = ChapterResult.ERROR
 
     def __init__(self, chaoxing: Chaoxing, course: dict[str, Any], tasks: list[ChapterTask], config: dict[str, Any]):
         self.chaoxing = chaoxing
@@ -603,11 +640,7 @@ class JobProcessor:
                     self._drain_pending_tasks()
                     return
 
-                try:
-                    task.result = process_chapter(self.chaoxing, self.course, task.point, self.speed, self.config)
-                except Exception:
-                    logger.exception("Chapter processing crashed: {}", task.point.get("title", "unknown"))
-                    task.result = ChapterResult.ERROR
+                self._process_task(task)
 
                 match task.result:
                     case ChapterResult.SUCCESS:
@@ -632,14 +665,22 @@ class JobProcessor:
 
                     case ChapterResult.ERROR:
                         task.tries += 1
+                        reason = task.error or "未达到成功状态"
                         logger.warning(
-                            "Retrying task {} ({}/{} attempts)",
+                            "Retrying task {} ({}/{} attempts), reason: {}",
                             task.point["title"],
                             task.tries,
                             self.max_tries,
+                            reason,
                         )
                         if task.tries >= self.max_tries:
-                            logger.error("Max retries reached for task: {}", task.point["title"])
+                            # Name the reason: this is the last chance to find out
+                            # why the chapter never completed.
+                            logger.error(
+                                "Max retries reached for task: {} (reason: {})",
+                                task.point["title"],
+                                reason,
+                            )
                             self.failed_tasks.append(task)
                             break
                         time.sleep(1)
@@ -701,11 +742,7 @@ class JobProcessor:
                     return
 
                 # 处理单个章节，并在需要时通过 config 中的回调上报章节完成进度
-                try:
-                    task.result = process_chapter(self.chaoxing, self.course, task.point, self.speed, self.config)
-                except Exception:
-                    logger.exception("Chapter processing crashed: {}", task.point.get("title", "unknown"))
-                    task.result = ChapterResult.ERROR
+                self._process_task(task)
 
                 # A run-level stop can be requested while process_chapter is in
                 # flight.  Do not create a fresh retry after shutdown starts.
@@ -738,11 +775,20 @@ class JobProcessor:
 
                     case ChapterResult.ERROR:
                         task.tries += 1
+                        reason = task.error or "未达到成功状态"
                         logger.warning(
-                            "Retrying task {} ({}/{} attempts)", task.point["title"], task.tries, self.max_tries
+                            "Retrying task {} ({}/{} attempts), reason: {}",
+                            task.point["title"],
+                            task.tries,
+                            self.max_tries,
+                            reason,
                         )
                         if task.tries >= self.max_tries:
-                            logger.error("Max retries reached for task: {}", task.point["title"])
+                            logger.error(
+                                "Max retries reached for task: {} (reason: {})",
+                                task.point["title"],
+                                reason,
+                            )
                             self.failed_tasks.append(task)
                             continue
                         # See NOT_OPEN branch: retry_thread re-puts the task,

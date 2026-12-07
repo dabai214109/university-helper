@@ -7,6 +7,7 @@ from base64 import b64encode
 
 import requests
 
+from .auth import build_cookie_jar
 from .crypto import HOME_KEY, VIDEO_KEY, WatchPoint, encrypt_secret_str, get_ev, hms
 
 logger = logging.getLogger(__name__)
@@ -53,7 +54,11 @@ class ZhihuishuLearning:
         self.proxies = proxies or {}
         self.uuid = uuid or ""
         self.session = requests.Session()
-        self.session.cookies.update(cookies)
+        # Login cookies are a flat dict and carry no domain, so the host-only
+        # ``SESSION`` cookie would also be sent to studyservice-api. That gateway
+        # then keeps the foreign session instead of issuing its own and answers
+        # every video request with 401. build_cookie_jar scopes it back.
+        self.session.cookies.update(build_cookie_jar(cookies))
 
     def _signed_post(self, url: str, payload: dict, key: bytes, site: str | None = None):
         """统一的 AES 签名 POST（对齐参考实现 zhidaoQuery）。
