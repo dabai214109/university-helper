@@ -497,13 +497,19 @@ async def chaoxing_qr_login(user_id: str = Depends(get_current_user_id)):
         # manager can re-authenticate) AND materialise the sign-in client now,
         # so the very next /courses call from the page already sees a session.
         try:
+            login_result = signin_manager.login_with_cookie_jar(user_id, cookies)
+            # The account name is only known after the client is materialised:
+            # `login_with_cookies` reads it from passport2 (`messageName`) and
+            # reports it as `data.name`. The QR payload's own nickname is what the
+            # phone sent during the scan and is usually empty, so reading that
+            # alone left the page showing the numeric uid instead of a name.
+            resolved_name, resolved_uid = resolve_account_label(result, login_result)
             chaoxing_cookie_vault.set(
                 user_id,
                 cookies,
-                nickname=str(result.get("nickname") or ""),
-                uid=str(result.get("uid") or ""),
+                nickname=resolved_name,
+                uid=resolved_uid,
             )
-            login_result = signin_manager.login_with_cookie_jar(user_id, cookies)
         except Exception:  # pragma: no cover - defensive
             logger.exception("Failed to establish QR session: session=%s", session_id)
             login_result = {"status": False, "message": "登录态建立失败，请重试"}
